@@ -64,10 +64,6 @@ def load_tracker_database() -> dict:
     trackers = data.get('trackers', {})
     return trackers if isinstance(trackers, dict) else {}
 
-def database_signature_count(db: dict) -> int:
-    """Number of trackers in the loaded database (report footer)."""
-    return len(db) if isinstance(db, dict) else 0
-
 # ------------------------------------------------------------------
 #  APK pulling (argv-only, guaranteed cleanup)
 # ------------------------------------------------------------------
@@ -139,6 +135,15 @@ def pull_apk(serial: str, package: str,
 
         if not local_paths:
             return [], 'Nessun APK scaricato con successo'
+        if len(local_paths) < len(apk_paths):
+            # A split failed to arrive without raising: the temp
+            # dir is already being removed by the finally block,
+            # so the paths in local_paths would be DANGLING.
+            # Returning them would let the caller scan zero
+            # existing files and report a false 'no trackers' —
+            # the 'unscannable never clean' rule forbids that.
+            return [], (f'Scaricamento APK parziale '
+                        f'({len(local_paths)}/{len(apk_paths)} split)')
         return local_paths, None
 
     finally:
@@ -168,20 +173,58 @@ _METACHARS = frozenset('.*+?[]{}()|^$')
 
 _MIN_FAST_PREFIX = 3
 
-def _prepare_signature(sig: str) -> tuple:
-    """Compile one signature to (pattern, fast_prefix), cached.
+def _literal_prefix(branch: str) -> bytes:
+    """Leading literal run of one signature branch.
 
-    pattern      -- signature compiled as a BYTES regex, once per
-                    process. A signature that fails to compile
-                    falls back to an escaped literal, so behavior
-                    can never regress.
-    fast_prefix  -- the leading LITERAL run with backslash-escapes
-                    unfolded. Any regex match must CONTAIN these
-                    bytes, so if they are absent from the data the
-                    regex is skipped entirely — the key performance
-                    safeguard when checking hundreds of patterns
-                    against multi-MB data. b'' when the literal run
-                    is too short or starts with a metacharacter.
+    The run stops at the first regex metacharacter and unfolds
+    backslash escapes. Returned as bytes; b'' when shorter than
+    the fast-gate minimum.
+    """
+    literal = []
+    i = 0
+    while i < len(branch):
+        ch = branch[i]
+        if ch == '\\' and i + 1 < len(branch):
+            literal.append(branch[i + 1])
+            i += 2
+            continue
+        if ch in _METACHARS:
+            break
+        literal.append(ch)
+        i += 1
+    # Safety: if the literal run is followed by a quantifier that
+    # can make the preceding character optional, the literal is
+    # not guaranteed to appear in a matching string. Refuse the
+    # gate (return b'') rather than risk a false negative.
+    if i < len(branch) and branch[i] in '*?{':
+        return b''
+    fast = ''.join(literal).encode('utf-8', errors='replace')
+    return fast if len(fast) >= _MIN_FAST_PREFIX else b''
+
+def _prepare_signature(sig: str) -> tuple:
+    """Compile one signature to (pattern, fast_prefixes), cached.
+
+    pattern        -- signature compiled as a BYTES regex, once
+                      per process. A signature that fails to
+                      compile falls back to an escaped literal, so
+                      behavior can never regress.
+    fast_prefixes  -- tuple of literal byte prefixes used as a
+                      skip gate. A regex match must CONTAIN at
+                      least one of them, so if they are all absent
+                      from the data the regex is skipped entirely
+                      — the key performance safeguard when checking
+                      hundreds of patterns against multi-MB data.
+
+    Alternation safety: the bundled database uses bare '|'
+    alternation (no groups — verified across all 428 signatures),
+    so for 'a.|b.' a match can begin with EITHER branch's literal
+    prefix. The gate therefore requires one prefix PER BRANCH and
+    skips only when NONE of them is present. Gating on the single
+    leading run (old behavior) caused false negatives: e.g.
+    'com.sam4mobile.|.S4MAnalytic' gated on 'com' and missed a DEX
+    containing only .S4MAnalytic. Empty tuple = no gate (some
+    branch has no usable literal prefix, or the signature is not
+    a plain alternation).
     """
     entry = _COMPILED_SIGNATURES.get(sig)
     if entry is not None:
@@ -193,31 +236,29 @@ def _prepare_signature(sig: str) -> tuple:
     except re.error:
         pattern = re.compile(re.escape(sig_bytes))
 
-    literal = []
-    i = 0
-    while i < len(sig):
-        ch = sig[i]
-        if ch == '\\' and i + 1 < len(sig):
-            literal.append(sig[i + 1])
-            i += 2
-            continue
-        if ch in _METACHARS:
-            break
-        literal.append(ch)
-        i += 1
+    if '|' in sig and '(' not in sig and '[' not in sig:
+        # Plain alternation only. With groups/character classes the
+        # naive split would be wrong, so such signatures (none in
+        # the bundled database) get no gate at all — correctness
+        # over speed.
+        branches = sig.split('|')
+        prefixes = [_literal_prefix(b) for b in branches]
+        if all(prefixes):
+            fasts = tuple(prefixes)
+        else:
+            fasts = ()
+    else:
+        fast = _literal_prefix(sig)
+        fasts = (fast,) if fast else ()
 
-    fast = ''.join(literal).encode('utf-8', errors='replace')
-    if len(fast) < _MIN_FAST_PREFIX:
-        fast = b''
-
-    entry = (pattern, fast)
+    entry = (pattern, fasts)
     _COMPILED_SIGNATURES[sig] = entry
     return entry
 
 def _match_signature(data: bytes, sig: str) -> bool:
     """True if the signature regex matches the byte buffer."""
-    pattern, fast = _prepare_signature(sig)
-    if fast and fast not in data:
+    pattern, fasts = _prepare_signature(sig)
+    if fasts and all(p not in data for p in fasts):
         return False
     return pattern.search(data) is not None
 
@@ -317,12 +358,17 @@ def _extract_class_names(dex_data: bytes) -> List[str]:
             names.append(s[1:-1].replace('/', '.'))
     return names
 
-def _scan_dex(apk_path: str, tracker_db: dict, hits: dict):
+def _scan_dex(apk_path: str, tracker_db: dict, hits: dict) -> bool:
     """Class-table scan of DEX files inside the APK ZIP.
 
     Only class names DEFINED in each DEX are matched. Guarded
     against zip bombs: cumulative decompressed DEX bytes are
     capped; a single unreadable DEX is skipped.
+
+    Returns True when the APK was readable (even if it contains
+    no DEX, e.g. a resource-only split), False when the file
+    could not be opened as a ZIP / read — the caller must treat
+    that as 'unscannable', never as clean.
     """
     try:
         with zipfile.ZipFile(apk_path, 'r') as zf:
@@ -330,11 +376,21 @@ def _scan_dex(apk_path: str, tracker_db: dict, hits: dict):
                          if n.endswith('.dex')]
             read_total = 0
             for dex_name in dex_names:
+                remaining = MAX_DEX_TOTAL - read_total
+                if remaining <= 0:
+                    break
                 try:
                     info = zf.getinfo(dex_name)
-                    if info.file_size > (MAX_DEX_TOTAL - read_total):
+                    # Declared size is a hint only — a crafted ZIP
+                    # can lie in the header. Read at most
+                    # remaining+1 bytes so the cap is enforced on
+                    # what is actually decompressed into memory.
+                    if info.file_size > remaining:
                         break
-                    dex_data = zf.read(dex_name)
+                    with zf.open(dex_name) as fh:
+                        dex_data = fh.read(remaining + 1)
+                    if len(dex_data) > remaining:
+                        break
                     read_total += len(dex_data)
                 except Exception:
                     continue
@@ -347,29 +403,43 @@ def _scan_dex(apk_path: str, tracker_db: dict, hits: dict):
                         if _match_signature(blob, sig):
                             hits.setdefault(
                                 tracker_name, []).append(sig)
+        return True
     except (zipfile.BadZipFile, OSError):
-        pass
+        return False
 
 # ------------------------------------------------------------------
 #  Public scan entry point
 # ------------------------------------------------------------------
 
 def scan_apk(apk_paths: List[str], tracker_db: dict,
-             progress_callback=None) -> dict:
+             progress_callback=None) -> Tuple[dict, bool]:
     """Scan one or more APK files for tracker signatures.
 
-    Returns {tracker_name: [sorted unique matched signatures]}.
+    Returns (hits, complete):
+      hits      -- {tracker_name: [sorted unique matched signatures]}
+      complete  -- True only if EVERY file was readable. False means
+                   at least one APK could not be opened/read, in
+                   which case the result is INCOMPLETE — the caller
+                   must report the app as unscannable (content
+                   unknown), never as clean. This is the honesty
+                   rule: a corrupt or unreadable split is never
+                   evidence of absence.
     """
     hits: dict = {}
     total = len(apk_paths) or 1
+    complete = True
     for idx, apk_path in enumerate(apk_paths):
         try:
-            _scan_dex(apk_path, tracker_db, hits)
+            if not _scan_dex(apk_path, tracker_db, hits):
+                complete = False
         except Exception:
-            continue      # one bad split never aborts the scan
+            # one bad split never aborts the scan, but it does mean
+            # the app was not fully analysed
+            complete = False
         if progress_callback:
             progress_callback(idx + 1, total)
-    return {name: sorted(set(sigs)) for name, sigs in hits.items()}
+    return ({name: sorted(set(sigs)) for name, sigs in hits.items()},
+            complete)
 
 # ------------------------------------------------------------------
 #  Session results cache (in memory only)
@@ -378,9 +448,15 @@ def scan_apk(apk_paths: List[str], tracker_db: dict,
 def _results_cache_key(package: str, version_code) -> str:
     return f'{package}_{version_code}' if version_code else package
 
-def get_cached_result(package: str, version_code='') -> dict:
-    return _RESULTS_MEMORY.get(
-        _results_cache_key(package, version_code), {})
+def reset_session_results() -> None:
+    """Drop all cached scan results (called at the start of a scan).
+
+    The cache is in-memory only and exists to avoid re-scanning the
+    same app within one session. Starting a fresh scan must forget
+    prior results so uninstalled or updated apps never linger in
+    the report or the summary counts.
+    """
+    _RESULTS_MEMORY.clear()
 
 def save_cached_result(package: str, version_code, trackers,
                        apk_size: int):

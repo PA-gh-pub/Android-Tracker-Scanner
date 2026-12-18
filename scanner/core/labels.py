@@ -1,8 +1,8 @@
 """Human-readable app-name lookup (fully local).
 
-Reads labels.json next to the Blog Tool root once, then serves
-dictionary lookups. Unmapped packages fall back to the package
-name — the tool is fully functional with an empty map.
+Reads labels.json once, then serves dictionary lookups. Unmapped
+packages fall back to the package name — the tool is fully
+functional with an empty map.
 """
 
 import json

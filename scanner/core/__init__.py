@@ -1,4 +1,4 @@
-"""Blog Tool core — read-only privacy scanning modules.
+"""Privacy Architect core — read-only privacy scanning modules.
 
 Modules:
     adb         — ADB binary discovery + timeout constants

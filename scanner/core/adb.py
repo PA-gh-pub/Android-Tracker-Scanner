@@ -17,12 +17,9 @@ from pathlib import Path
 # ------------------------------------------------------------------
 
 TIMEOUTS = {
-    'adb_version': 5,       # `adb version` availability probe
-    'server_start': 10,     # `adb start-server`
     'getprop': 5,           # single property read
-    'devices_list': 10,     # `adb devices -l`
+    'devices_list': 10,     # `adb devices`
     'shell_short': 10,      # pm path, short shell commands
-    'shell_medium': 30,     # dumpsys of a single package
     'shell_long': 60,       # general shell commands
     'dumpsys_bulk': 120,    # full `dumpsys package` (hundreds of apps)
     'install': 120,         # APK pull over USB

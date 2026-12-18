@@ -126,15 +126,12 @@ def get_device_info(serial: str) -> Dict:
     }
 
 
-def list_devices() -> List[Dict]:
-    """Connected devices (USB or network), state 'device' only.
+def find_connected_serials() -> List[str]:
+    """Serials of devices in state 'device' (authorized, online).
 
-    Uses the bulk-prop path per device so the returned dicts match
-    get_device_info()'s shape exactly.
+    Only `adb devices` is run — no per-device getprop. Returns []
+    when adb reports no authorized device.
     """
-    subprocess.run(
-        [ADB_PATH, 'start-server'],
-        capture_output=True, text=True, timeout=TIMEOUTS['server_start'])
     result = subprocess.run(
         [ADB_PATH, 'devices'],
         capture_output=True, text=True, timeout=TIMEOUTS['devices_list'])
@@ -145,7 +142,7 @@ def list_devices() -> List[Dict]:
         parts = line.split()
         if len(parts) >= 2 and parts[1] == 'device':
             serials.append(parts[0])
-    return [get_device_info(s) for s in serials]
+    return serials
 
 
 # ------------------------------------------------------------------
@@ -303,22 +300,3 @@ def _parse_dumpsys(stdout: str,
     if not include_system:
         apps = [a for a in apps if not a.is_system]
     return apps
-
-
-def build_permission_index(apps: List[AppInfo]) -> Dict:
-    """{leaf: [packages]} for active apps, plus locked-index map.
-
-    Mirrors the index build used by the report: only apps runnable
-    for user 0 count, so uninstalled/disabled apps never inflate
-    permission-holder lists.
-    """
-    index: Dict[str, List[str]] = {}
-    locked: Dict[str, Dict[str, Set[str]]] = {}
-    for app in apps:
-        if not app.is_active:
-            continue
-        for leaf in app.permissions_granted:
-            index.setdefault(leaf, []).append(app.package_name)
-        if app.locked_perms:
-            locked[app.package_name] = app.locked_perms
-    return {'index': index, 'locked': locked}

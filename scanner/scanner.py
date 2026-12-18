@@ -10,15 +10,15 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import queue
 import threading
-import json
 from datetime import datetime
 
 from core.theme import THEME
 from ui import GradientBanner, Card, ThemedButton, LogText
-from core.app_scan import get_device_info, get_installed_apps, build_permission_index
+from core.app_scan import (get_device_info, get_installed_apps,
+                           find_connected_serials)
 from core.tracker_scan import (
     load_tracker_database, pull_apk, scan_apk, cleanup_apk,
-    get_all_cached_results, save_cached_result)
+    get_all_cached_results, save_cached_result, reset_session_results)
 from core.report import build_report_html
 
 # ------------------------------------------------------------------
@@ -26,7 +26,7 @@ from core.report import build_report_html
 # ------------------------------------------------------------------
 
 def scan_stream(serial):
-    """Generator of JSON events. Same contract as the HTTP version.
+    """Generator of JSON events for the scan UI.
 
     Emits: {'event': 'phase'|'detail'|'done'|'error', ...}
     Progress runs 0→100% across four phases.
@@ -59,6 +59,9 @@ def scan_stream(serial):
             yield {'event': 'detail', 'text': (
                 'ATTENZIONE: database firme non trovato'),
                    'progress': 10}
+        # A scan is a fresh session: drop results from any previous
+        # run so uninstalled/updated apps never linger in the report.
+        reset_session_results()
         unscanned = []
         total = len(user_apps) or 1
         for i, app in enumerate(user_apps):
@@ -66,18 +69,19 @@ def scan_stream(serial):
             yield {'event': 'detail', 'text': (
                 f'Analisi {i + 1}/{len(user_apps)}: {app.package_name}'),
                    'progress': pct}
-            cached = get_all_cached_results().get(
-                f'{app.package_name}_{app.version_code}')
-            if cached and cached.get('trackers'):
-                continue
             paths, _err = pull_apk(serial, app.package_name)
             if not paths:
                 unscanned.append(app.package_name)
                 continue
             try:
-                hits = scan_apk(paths, db)
-                save_cached_result(
-                    app.package_name, app.version_code, hits, 0)
+                hits, complete = scan_apk(paths, db)
+                if complete:
+                    save_cached_result(
+                        app.package_name, app.version_code, hits, 0)
+                else:
+                    # Some split could not be read: the app's
+                    # content is unknown — never a clean result.
+                    unscanned.append(app.package_name)
             finally:
                 cleanup_apk(paths)
 
@@ -119,14 +123,12 @@ class ScannerApp:
         self.root = tk.Tk()
         self.root.title('Privacy Architect — Scanner')
         self.root.geometry('540x740')
-        self.root.geometry('580x720')
         self.root.resizable(True, True)
         self._build_ui()
         self.root.protocol('WM_DELETE_WINDOW', self._quit)
         self.root.after(100, self._poll_queue)
 
     def _build_ui(self):
-        self.root.geometry('540x740')
         self.root.configure(bg=THEME['bg_light'])
         self.root.minsize(460, 560)
 
@@ -214,17 +216,7 @@ class ScannerApp:
         # Detect device once at scan start
         if not self.serial:
             try:
-                from core.adb import ADB_PATH, TIMEOUTS
-                import subprocess
-                result = subprocess.run(
-                    [ADB_PATH, 'devices'],
-                    capture_output=True, text=True,
-                    timeout=TIMEOUTS['devices_list'])
-                serials = []
-                for line in (result.stdout or '').strip().splitlines()[1:]:
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1] == 'device':
-                        serials.append(parts[0])
+                serials = find_connected_serials()
                 if not serials:
                     messagebox.showerror(
                         'Nessun dispositivo',

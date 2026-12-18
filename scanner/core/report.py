@@ -1,15 +1,15 @@
 """Italian-language HTML report builder.
 
-Four sections only: header, device, apps by dangerous permissions,
-tracker results, footer. The report is returned as a string — this
-module never writes to disk.
+Sections: header, device, apps with the most dangerous permissions,
+ROM-locked permissions, tracker results, footer. The report is
+returned as a string — this module never writes to disk.
 """
 
 import html
 from datetime import datetime
 
 from .labels import display_name, display_key
-from .app_scan import DANGEROUS_PERMISSIONS
+from .app_scan import DANGEROUS_PERMISSIONS, lock_reason
 
 _CSS = """
 :root {
@@ -123,6 +123,43 @@ def _section_top_apps(apps):
             '<table><tr><th>App</th><th>Perm. detenuti</th></tr>'
             f'{rows}</table>')
 
+def _section_locked(apps):
+    """ROM-locked dangerous permissions (not revocable via ADB).
+
+    A ROM can pin a grant with SYSTEM_FIXED / GRANTED_BY_ROLE so
+    `pm revoke` is silently ignored. The report must say so
+    honestly rather than leave the reader wondering why a
+    permission can't be removed. Only active apps with at least
+    one locked dangerous grant are listed.
+    """
+    dangerous = set(DANGEROUS_PERMISSIONS)
+    rows = []
+    for app in apps:
+        if not app.is_active or not app.locked_perms:
+            continue
+        locked = {leaf: flags
+                  for leaf, flags in app.locked_perms.items()
+                  if leaf in dangerous
+                  and leaf in app.permissions_granted}
+        if not locked:
+            continue
+        items = ', '.join(
+            f'{_esc(leaf)} ({_esc(lock_reason(flags) or "?")})'
+            for leaf, flags in sorted(locked.items()))
+        rows.append(
+            f'<tr><td data-pkg="{_esc(app.package_name)}">'
+            f'{_esc(display_name(app.package_name))}</td>'
+            f'<td>{items}</td></tr>')
+    if not rows:
+        return ''
+    return ('<h2>Permessi bloccati dalla ROM</h2>'
+            '<p class="muted">Questi permessi pericolosi sono '
+            'concessi e protetti dalla ROM del dispositivo: ADB '
+            'non può revocarli.</p>'
+            '<table><tr><th>App</th>'
+            '<th>Permessi bloccati (motivo)</th></tr>'
+            + ''.join(rows) + '</table>')
+
 def _section_trackers(results, unscanned):
     parts = ['<h2>Risultati scansione tracker</h2>']
     entries = []
@@ -174,15 +211,16 @@ def build_report_html(device, apps, tracker_results=None,
         + _section_header(device)
         + _section_device(device)
         + _section_top_apps(apps)
+        + _section_locked(apps)
         + _section_trackers(tracker_results or {}, unscanned)
         + '<footer>'
         '<p><strong>Privacy Architect</strong> — tutti i dati '
         'provengono esclusivamente da questo computer; nulla '
         'viene caricato online e nessun dato viene salvato.</p>'
         '<p><strong>Metodologia:</strong> il rilevamento dei '
-        'tracker è basato su firme ({n_firme} nel database '
-        'locale) e confronta i nomi di classi note di tracker '
-        'con il codice compilato dentro ogni pacchetto '
+        'tracker è basato su firme ({n_firme} tracker nel '
+        'database locale) e confronta i nomi di classi note di '
+        'tracker con il codice compilato dentro ogni pacchetto '
         '(metodologia Exodus Privacy). L\'assenza di '
         'corrispondenze non garantisce che un app sia priva di '
         'tracker, e tracker sconosciuti non verranno rilevati. I '
